@@ -2065,13 +2065,15 @@ def test_scons():
                 return max(gaps[len(gaps) // 2] * 20.0, 1e-4)
 
             def gpu_frame_period(times, split_gap):
-                # The median gap that separates frames. split_gap is the smaller
-                # gap between zones inside one frame, so those are left out.
+                # Gaps larger than split_gap separate bursts. The median of
+                # those is the short gap between two passes of one frame. The
+                # long gap is the next frame, and a frame already queued can
+                # start after one of those. The 90th percentile is that long gap.
                 xs = sorted(times)
                 gaps = sorted(b - a for a, b in zip(xs, xs[1:]) if b - a > split_gap)
                 if not gaps:
                     return 1e-3
-                return gaps[len(gaps) // 2]
+                return gaps[min(len(gaps) - 1, int(len(gaps) * 0.9))]
 
             def split_gpu_silence(times, stop_t, start_t, eps):
                 # The stop message is written and capture turns off before the
@@ -2088,7 +2090,10 @@ def test_scons():
                 gap = gpu_frame_gap(before or mid)
                 frame = gpu_frame_period(before or mid, gap)
                 max_bursts = 3
-                drain = max(frame * 3.0, 5e-3)
+                # One long gap, plus a little jitter. Three times the short
+                # gap stayed under the long one, so the next queued frame
+                # looked like it had been submitted while silenced.
+                drain = max(frame * 1.25, 5e-3)
                 bursts = [[mid[0]]]
                 for t in mid[1:]:
                     if t - bursts[-1][-1] > gap:
