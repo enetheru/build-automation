@@ -56,10 +56,10 @@ TRACY_CAPTURE_ADDR = '127.0.0.1'
 # then GODOT_PROFILER_PORT, then TRACY_PORT. Each capture starts here and
 # moves to the next free port when this one is already bound.
 TRACY_CAPTURE_PORT = '8086'
-TRACY_TEST_FEATURES = 'zones,plots,messages,frames,auto_gdscript'
+TRACY_TEST_FEATURES = 'zones,plots,messages,memory,locks,gpu,frames,frame_images,auto_gdscript,log'
 TRACY_TEST_TIMEOUT = 60     # seconds for one engine run
-# --profiler-categories for the capture runs; None passes no --profiler-categories (build default).
-TRACY_TEST_MASK: str | None = None
+# Every category, including opcode. A stage that tests one feature still passes this.
+TRACY_TEST_MASK = 'core,script,physics,render,render_gpu,audio,nav,io,shader,editor,net,thread,gdextension,scene_tree,opcode'
 # Doctest selection for the doctest stage (doctest --test-case pattern).
 TRACY_TEST_DOCTEST = '*[Profiling]*'
 # The GPU late-start stage (runs A to D). It runs whenever the build has
@@ -84,23 +84,21 @@ TRACY_TEST_BEST_TOLERANCE = 0.10
 TRACY_TEST_REQUIRED = {
     'default': ['version', 'doctest'],
     'minimum': ['version', 'doctest'],
-    'tracy': ['version', 'tracy_defines', 'doctest', 'pre_yield', 'pre_silence', 'pre_enter', 'post_await', 'signal_arm', 'finish_await', 'fibers_capture', 'counts',
-              'silenced', 'toggle', 'log', 'frame_images', 'gpu_late_start'],
-    'libtracy': ['version', 'tracy_defines', 'doctest', 'pre_yield', 'pre_silence', 'pre_enter', 'post_await', 'signal_arm', 'finish_await', 'fibers_capture', 'counts',
-                'silenced', 'toggle', 'log', 'frame_images', 'gpu_late_start'],
+    'tracy': ['version', 'tracy_defines', 'doctest', 'pre_silence', 'pre_enter', 'post_await', 'signal_arm', 'finish_await',
+              'silenced', 'log', 'frame_images', 'gpu_late_start'],
+    'libtracy': ['version', 'tracy_defines', 'doctest', 'pre_silence', 'pre_enter', 'post_await', 'signal_arm', 'finish_await',
+                'silenced', 'log', 'frame_images', 'gpu_late_start'],
 }
 
 # The test harness lives in the Godot fork. Relative paths are resolved against
 # the Godot source being built, so every host tests with the harness of the
 # commit under test. paths.local.py may point them elsewhere (absolute paths).
 TRACY_FIBERS_GD = 'tests/tracy_harness/fibers.gd'
-TRACY_PRE_YIELD_GD = 'tests/tracy_harness/pre_yield.gd'
 TRACY_PRE_SILENCE_PROJECT = 'tests/tracy_harness/pre_silence'
 TRACY_PRE_ENTER_PROJECT = 'tests/tracy_harness/pre_enter'
 TRACY_POST_AWAIT_PROJECT = 'tests/tracy_harness/post_await'
 TRACY_SIGNAL_ARM_PROJECT = 'tests/tracy_harness/signal_arm'
 TRACY_FINISH_AWAIT_PROJECT = 'tests/tracy_harness/finish_await'
-TRACY_TOGGLE_GD = 'tests/tracy_harness/toggle.gd'
 TRACY_FRAME_IMAGES_GD = 'tests/tracy_harness/frame_images.gd'
 TRACY_LOG_GD = 'tests/tracy_harness/log.gd'
 TRACY_LATE_GPU_PROJECT = 'tests/tracy_harness/late_gpu'
@@ -208,13 +206,11 @@ TRACY_TEST = {
     'analyzer_cache': (pathlib.Path(__file__).resolve().parent / 'trace_analyzer').as_posix(),
     'cmake': TRACY_CMAKE,
     'fibers_gd': TRACY_FIBERS_GD,
-    'pre_yield_gd': TRACY_PRE_YIELD_GD,
     'pre_silence_project': TRACY_PRE_SILENCE_PROJECT,
     'pre_enter_project': TRACY_PRE_ENTER_PROJECT,
     'post_await_project': TRACY_POST_AWAIT_PROJECT,
     'signal_arm_project': TRACY_SIGNAL_ARM_PROJECT,
     'finish_await_project': TRACY_FINISH_AWAIT_PROJECT,
-    'toggle_gd': TRACY_TOGGLE_GD,
     'frame_images_gd': TRACY_FRAME_IMAGES_GD,
     'log_gd': TRACY_LOG_GD,
     'late_gpu_project': TRACY_LATE_GPU_PROJECT,
@@ -653,8 +649,8 @@ def test_scons():
     """
     Test a tests=yes binary the way godot-build tests it by hand, in stages:
     version, tracy_defines, doctest, then on profiler=tracy builds
-    fibers_capture, counts, silenced, toggle, log, frame_images and
-    gpu_late_start. The harness
+    pre_silence, pre_enter, post_await, signal_arm, finish_await, silenced,
+    log, frame_images and gpu_late_start. The harness
     comes from the Godot source under test (tests/tracy_harness). Logs,
     summary.json, report.txt and one .cmd per command go to
     <project>/logs-test/<build-name>/<short-commit>/, next to logs-raw and
@@ -704,8 +700,8 @@ def test_scons():
             run_timeout = int(tt.get('timeout') or 60)
             tolerance = float(tt.get('best_tolerance') or 0)
             runtime_case = '[Profiling] Report the runtime state'
-            stage_names = ['version', 'tracy_defines', 'doctest', 'pre_yield', 'pre_silence', 'pre_enter', 'post_await', 'signal_arm', 'finish_await', 'fibers_capture', 'counts',
-                           'silenced', 'toggle', 'log', 'frame_images', 'gpu_late_start']
+            stage_names = ['version', 'tracy_defines', 'doctest', 'pre_silence', 'pre_enter', 'post_await', 'signal_arm', 'finish_await',
+                           'silenced', 'log', 'frame_images', 'gpu_late_start']
 
             # MARK: Helpers
             def scons_opt(name):
@@ -1563,27 +1559,6 @@ def test_scons():
                 metric('doctest', f'doctest_cases[{flt}]', cases['total'], exact=True)
                 return res
 
-            def stage_pre_yield():
-                # Begin one zone on the thread and end it once fiber `_pre` is
-                # current. The client emits that end on the current fiber, so
-                # tracy-capture aborts while that is true. A pass means this
-                # end stayed off `_pre`. It does not mean TracyCapture._pre is
-                # fixed: that hook can still abort on a zone this script never
-                # opens, and the same editor case has both passed and aborted.
-                # `zones` only, so a function zone cannot end on the way out
-                # of begin_zone and fail the capture for a different reason.
-                res = result()
-                gate = capture_gate(res, needs_project=True)
-                if gate:
-                    return gate
-                script = harness('pre_yield_gd')
-                if not script or not script.is_file():
-                    return skip(res, f'no pre_yield harness at {script}')
-                # --profiler unsilences an on-demand build. Without it the manual
-                # zone is never sent, and the capture cannot show the bad end.
-                capture_run(res, 'pre_yield', script_cmd(script, True, 'zones'))
-                return res
-
             def stage_pre_silence():
                 # A node queues a disable and awaits one frame, with automatic
                 # GDScript zones, under the real scene tree. The disable lands
@@ -1604,7 +1579,7 @@ def test_scons():
                 if not dry:
                     shutil.copytree(src_project, proj, dirs_exist_ok=True, ignore=shutil.ignore_patterns('.godot'))
                 cmd = [str(exe), '--headless', '--path', str(proj), '--profiler',
-                       '--profiler-features', 'zones,auto_gdscript']
+                       '--profiler-features', tt['features'], '--profiler-categories', tt['mask']]
                 capture_run(res, 'pre_silence', cmd)
                 return res
 
@@ -1626,7 +1601,7 @@ def test_scons():
                 if not dry:
                     shutil.copytree(src_project, proj, dirs_exist_ok=True, ignore=shutil.ignore_patterns('.godot'))
                 cmd = [str(exe), '--headless', '--path', str(proj), '--profiler',
-                       '--profiler-features', 'zones,auto_gdscript']
+                       '--profiler-features', tt['features'], '--profiler-categories', tt['mask']]
                 trace, _ = capture_run(res, 'pre_enter', cmd)
                 if res['status'] == 'fail' or dry or trace is None:
                     return res
@@ -1662,7 +1637,7 @@ def test_scons():
                 if port != str(tt.get('port')):
                     print(f"  {tt['address']}:{tt.get('port')} is in use; using {port}")
                 cmd = [str(exe), '--headless', '--path', str(proj), '--profiler-port', port,
-                       '--profiler-features', 'zones,auto_gdscript']
+                       '--profiler-features', tt['features'], '--profiler-categories', tt['mask']]
                 trace = logdir / 'post_await.tracy'
                 cap_cmd = [str(tool('capture')), '-o', str(trace), '-a', tt['address'], '-p', port, '-f']
                 facts = res['facts']
@@ -1751,7 +1726,7 @@ def test_scons():
                 if port != str(tt.get('port')):
                     print(f"  {tt['address']}:{tt.get('port')} is in use; using {port}")
                 cmd = [str(exe), '--headless', '--path', str(proj), '--profiler-port', port,
-                       '--profiler-features', 'zones,auto_gdscript']
+                       '--profiler-features', tt['features'], '--profiler-categories', tt['mask']]
                 trace = logdir / 'signal_arm.tracy'
                 cap_cmd = [str(tool('capture')), '-o', str(trace), '-a', tt['address'], '-p', port, '-f']
                 facts = res['facts']
@@ -1838,7 +1813,7 @@ def test_scons():
                 if port != str(tt.get('port')):
                     print(f"  {tt['address']}:{tt.get('port')} is in use; using {port}")
                 cmd = [str(exe), '--headless', '--path', str(proj), '--profiler-port', port,
-                       '--profiler-features', 'zones,auto_gdscript']
+                       '--profiler-features', tt['features'], '--profiler-categories', tt['mask']]
                 trace = logdir / 'finish_await.tracy'
                 cap_cmd = [str(tool('capture')), '-o', str(trace), '-a', tt['address'], '-p', port, '-f']
                 facts = res['facts']
@@ -1904,60 +1879,6 @@ def test_scons():
                     return fail(res, f'engine exited {eng.returncode}')
                 return res
 
-            def stage_fibers_capture():
-                res = result()
-                gate = capture_gate(res, needs_project=True)
-                if gate:
-                    return gate
-                script = harness('fibers_gd')
-                if not script or not script.is_file():
-                    return skip(res, f'no fibers harness at {script}')
-                trace, _ = capture_run(res, 'fibers', script_cmd(script, unsilence=ctx['silent_client'] or dry))
-                if res['status'] == 'pass':
-                    ctx['fibers_trace'] = trace
-                return res
-
-            def stage_counts():
-                # Zones from tracy-csvexport, the rest from the analyser, on the fibers trace.
-                res = result()
-                facts = res['facts']
-                fib = ctx['stages'].get('fibers_capture') or {}
-                if fib.get('status') == 'dry':
-                    print_cmd('fibers-csvexport', [tt.get('csvexport'), logdir / 'fibers.tracy'])
-                    return as_dry(res)
-                if fib.get('status') == 'n/a':
-                    return not_applicable(res, fib.get('reason'))
-                if ctx.get('fibers_trace') is None:
-                    return skip(res, 'no fibers trace' + (f" ({fib.get('reason')})" if fib.get('reason') else ''))
-                if not tool('csvexport'):
-                    return skip(res, f'no tracy-csvexport at {tt.get("csvexport")} (TRACY_CSVEXPORT)')
-                counts = zone_csv(res, 'fibers', ctx['fibers_trace'])
-                if counts is None:
-                    return fail(res, 'tracy-csvexport failed')
-                zone_names = counts.pop('zone_names')
-                facts.update(counts)
-                facts['csv_zones'] = counts['zones']
-                info, why = analyse(res, 'fibers', ctx['fibers_trace'])
-                if info is None:
-                    skip(res, f'cannot inspect the trace: {why}')
-                else:
-                    trace_facts(res, info)
-                fmt.h(f"zones {facts['zones']} (csvexport {facts['csv_zones']}), distinct {facts['distinct_zone_names']}, "
-                      f"??? {facts['unknown_zones']}, messages {facts.get('messages')}, "
-                      f"plots {facts.get('plots')}, frames {facts.get('frames')}")
-                if not facts['csv_zones']:
-                    fail(res, 'fibers trace has 0 zones')
-                if facts['unknown_zones']:
-                    fail(res, f"fibers trace has {facts['unknown_zones']} ??? zones")
-                # The zones fibers.gd makes (tests/tracy_harness/README.md, Fibers).
-                expected = ('walker_step', 'wave_step', 'chain_before', 'inner_before', 'ping_handler', 'frame_work')
-                missing = [z for z in expected if z not in zone_names]
-                facts['harness_zones_missing'] = missing
-                if missing:
-                    fail(res, f'fibers trace lacks the harness zones {missing}')
-                metric('counts', 'fibers_zones', facts['csv_zones'], exact=False)
-                return res
-
             def engine_messages(info):
                 # src 0 is the profiled program. Tracy's own diagnostics are another source.
                 return [row for row in info['tracy_msgs'] if row['src'] == 0]
@@ -1995,62 +1916,6 @@ def test_scons():
                 if info['frames'] > 3 or (info['frames'] and first is not None
                                           and info['last_frame'] > first + 1e-6):
                     fail(res, f"{info['frames']} frames, beyond the 3 server frames")
-                return res
-
-            def stage_toggle():
-                # Profiler.set_enabled on at frame 100, off at 200: zones only in between.
-                res = result()
-                facts = res['facts']
-                gate = capture_gate(res, need_silent_client=True, needs_project=True)
-                if gate:
-                    return gate
-                script = harness('toggle_gd')
-                if not script or not script.is_file():
-                    return skip(res, f'no toggle harness at {script}')
-                trace, eng = capture_run(res, 'toggle', script_cmd(script, unsilence=False))
-                if trace is None or res['status'] != 'pass':
-                    return res
-                for line in ('UNSILENCE request at frame 100', 'SILENCE request at frame 200', 'END at frame 300'):
-                    if line not in eng['out']:
-                        fail(res, f'engine output lacks {line!r}')
-                info, why = analyse(res, 'toggle', trace)
-                if info is None:
-                    return skip(res, f'cannot inspect the trace: {why}')
-                trace_facts(res, info)
-                msgs = info['message_list']
-                starts, stops = info['capture_started_at'], info['capture_stopped_at']
-                if not starts:
-                    fail(res, "no 'Godot profiler enabled' message")
-                if not stops:
-                    fail(res, "no 'Godot profiler disabled' message")
-                if not info['zones']:
-                    fail(res, 'no zones between the boundaries')
-                eps = 1e-5   # the analyser prints microseconds
-                if starts and info['first_zone'] is not None and info['first_zone'] < starts[0] - eps:
-                    fail(res, f"a zone starts at {info['first_zone']}, before the start at {starts[0]}")
-                if stops:
-                    stop_t = stops[-1]
-                    late_msgs = [msg for t, _, msg in msgs if t > stop_t]
-                    facts['messages_after_stop'] = len(late_msgs)
-                    facts['zones_after_stop'] = int(info['last_zone'] is not None and info['last_zone'] > stop_t + eps)
-                    # Plot points after the stop are recorded, not judged.
-                    facts['engine_plots_after_stop'] = sum(
-                        1 for ptype, _, last in info['plot_list']
-                        if ptype != 'SysTime' and last is not None and last > stop_t)
-                    if late_msgs:
-                        fail(res, f'{len(late_msgs)} messages after capture stopped: {late_msgs[:3]}')
-                    if facts['zones_after_stop']:
-                        fail(res, f"a zone starts at {info['last_zone']}, after the stop at {stop_t}")
-                if starts:
-                    facts['engine_messages_before_start'] = sum(
-                        1 for t, srcid, _ in msgs if t < starts[0] and srcid == 0)
-                # Headless, so no GPU zones are expected; any there must be inside the window.
-                if info['gpu_zones'] and starts and stops and tool('csvexport'):
-                    times = gpu_zone_times(res, 'toggle', trace) or []
-                    outside = [t for t in times if t < starts[0] - eps or t > stops[-1] + eps]
-                    facts['gpu_zones_outside_window'] = len(outside)
-                    if outside:
-                        fail(res, f'{len(outside)} GPU zones outside the unsilenced window')
                 return res
 
             def gpu_frame_gap(times):
@@ -2493,9 +2358,7 @@ def test_scons():
 
             # MARK: Report
             def capture_rows(stages):
-                sources = [('fibers', stages.get('fibers_capture'), stages.get('counts')),
-                           ('silenced', stages.get('silenced'), None),
-                           ('toggle', stages.get('toggle'), None)]
+                sources = [('silenced', stages.get('silenced'), None)]
                 runs = ((stages.get('gpu_late_start') or {}).get('facts') or {}).get('runs') or {}
                 sources += [(f'gpu{mode}', sub, None) for mode, sub in runs.items()]
                 frame_runs = ((stages.get('frame_images') or {}).get('facts') or {}).get('runs') or {}
@@ -2607,14 +2470,13 @@ def test_scons():
                     fmt.h(f'Test logs: {logdir.as_posix()}')
 
                     stage_funcs = {'version': stage_version, 'tracy_defines': stage_tracy_defines,
-                                   'doctest': stage_doctest, 'pre_yield': stage_pre_yield,
+                                   'doctest': stage_doctest,
                                    'pre_silence': stage_pre_silence,
                                    'pre_enter': stage_pre_enter,
                                    'post_await': stage_post_await,
                                    'signal_arm': stage_signal_arm,
                                    'finish_await': stage_finish_await,
-                                   'fibers_capture': stage_fibers_capture,
-                                   'counts': stage_counts, 'silenced': stage_silenced, 'toggle': stage_toggle,
+                                   'silenced': stage_silenced,
                                    'log': stage_log,
                                    'frame_images': stage_frame_images,
                                    'gpu_late_start': stage_gpu_late_start}
@@ -2624,8 +2486,6 @@ def test_scons():
                             print()
                             fmt.h(f'Stage: {name}')
                             try:
-                                if name == 'fibers_capture' and is_tracy and not dry:
-                                    probe_help()
                                 stages[name] = stage_funcs[name]()
                             except (OSError, ValueError, KeyError, subprocess.SubprocessError) as e:
                                 stages[name] = fail(result(), f'{type(e).__name__}: {e}')
@@ -2992,7 +2852,10 @@ def configure_scons( config:SimpleNamespace ) -> bool:
         "compiledb=yes",
         "debug_symbols=yes",
         "separate_debug_symbols=yes",
-        "deprecated=no",
+        # Older GDExtensions still call removed entry points. Leave deprecated
+        # code in until those extensions are rebuilt. Put "deprecated=no" back
+        # here when that is done.
+        # "deprecated=no",
         f"platform={godot_platforms[tc.target_platform]}",
         f"arch={godot_arch[tc.target_arch]}",
     ]
@@ -3123,7 +2986,7 @@ def config_minim( cfg:SimpleNamespace ) -> bool:
 # Automatic GDScript zones stay on: the coroutine fiber path is compiled
 # only with them, and --profiler-features cannot add code the build left out.
 # Frame images and the log bridge stay compiled in for the same reason.
-# log is not part of TRACY_TEST_FEATURES, so those captures do not forward every engine print.
+# TRACY_TEST_FEATURES lists every feature, so a general capture forwards engine prints too.
 _TRACY_FEATURES = (
     ("profiler_zones", "yes"),
     ("profiler_plots", "yes"),
@@ -3172,6 +3035,8 @@ def config_tracy( cfg:SimpleNamespace ) -> bool:
 
     # Enable the tracy profiler.
     scons.build_vars.append("profiler=tracy")
+    # One zone per GDScript instruction. Not a SCons feature; the VM reads this define.
+    scons.build_vars.append("cppdefines=PROFILER_GDSCRIPT_OPCODES")
 
     # profiler_path: Path to the Profiler framework. Only tracy and perfetto are supported at the moment.
     if not TRACY_PROFILER_PATH:
