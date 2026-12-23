@@ -115,6 +115,10 @@ TRACY_ANALYZER_SRC = 'misc/scripts/tracy/trace_analyzer/trace_analyzer.cpp'
 #   tracy-csvexport for the capture stages.
 TRACY_SOURCE_PATH: str | None = None
 TRACY_REF: str | None = None
+# More private-fork branches checked out beside TRACY_REF. Each one that
+# exists in TRACY_SOURCE_PATH gets its own build directories and install
+# folder. The folder name is git describe's version (`4.7.2~`, `4.8~`).
+TRACY_EXTRA_REFS: tuple[str, ...] = ('tracy-4.8',)
 TRACY_PROFILER_PATH: str | None = None
 TRACY_TOOLS_PATH: str | None = None
 TRACY_CAPTURE: str | None = None
@@ -141,7 +145,7 @@ GODOT_INSTALL_PATH: str | None = None
 
 # Names paths.local.py may set. The shared settings above may be overridden too.
 _LOCAL_OVERRIDES = (
-    'TRACY_SOURCE_PATH', 'TRACY_REF', 'TRACY_PROFILER_PATH', 'TRACY_TOOLS_PATH',
+    'TRACY_SOURCE_PATH', 'TRACY_REF', 'TRACY_EXTRA_REFS', 'TRACY_PROFILER_PATH', 'TRACY_TOOLS_PATH',
     'TRACY_CAPTURE', 'TRACY_CSVEXPORT', 'TRACY_ANALYZER_SRC', 'TRACY_ANALYZER', 'TRACY_CMAKE',
     'TRACY_FIBERS_GD', 'TRACY_PRE_YIELD_GD', 'TRACY_PRE_SILENCE_PROJECT', 'TRACY_PRE_ENTER_PROJECT', 'TRACY_POST_AWAIT_PROJECT', 'TRACY_SIGNAL_ARM_PROJECT', 'TRACY_FINISH_AWAIT_PROJECT', 'TRACY_TOGGLE_GD', 'TRACY_FRAME_IMAGES_GD', 'TRACY_LOG_GD',
     'TRACY_LATE_GPU_PROJECT',
@@ -232,6 +236,40 @@ TRACY_TEST = {
     'timeout': TRACY_TEST_TIMEOUT,
 }
 
+def _local_head_exists(repo: pathlib.Path, ref: str) -> bool:
+    """True when `ref` is a branch in the local checkout."""
+    if not repo.exists():
+        return False
+    import git
+    from git.exc import GitCommandError
+    try:
+        git.cmd.Git(repo).rev_parse('--verify', '--quiet', f'refs/heads/{ref}')
+    except GitCommandError:
+        return False
+    return True
+
+
+_tracy_refs_cache: list[str] | None = None
+
+
+def tracy_source_refs() -> list[str]:
+    """TRACY_REF plus any TRACY_EXTRA_REFS that exist in the local checkout."""
+    global _tracy_refs_cache
+    if _tracy_refs_cache is not None:
+        return _tracy_refs_cache
+    refs: list[str] = []
+    if TRACY_REF:
+        refs.append(TRACY_REF)
+    repo = pathlib.Path(TRACY_SOURCE_PATH) if TRACY_SOURCE_PATH else None
+    for ref in TRACY_EXTRA_REFS or ():
+        if ref in refs or repo is None:
+            continue
+        if _local_head_exists(repo, ref):
+            refs.append(ref)
+    _tracy_refs_cache = refs
+    return refs
+
+
 sources:dict = {
     'origin': origin,
     '4.5': SimpleNamespace({**vars(origin), **{
@@ -246,12 +284,15 @@ sources:dict = {
 }
 
 # The Tracy fork only exists where paths.local.py points at it.
-if TRACY_SOURCE_PATH and TRACY_REF:
-    sources['tracy'] = SimpleNamespace({**vars(origin), **{
-        'remote':'godot-private',
-        'url': TRACY_SOURCE_PATH,
-        'ref': TRACY_REF
-    }})
+# Each ref is its own source. The build name and install folder come from
+# git describe, so `tracy` and `tracy-4.8` do not share a directory.
+if TRACY_SOURCE_PATH:
+    for _tracy_ref in tracy_source_refs():
+        sources[_tracy_ref.replace('/', '-')] = SimpleNamespace({**vars(origin), **{
+            'remote':'godot-private',
+            'url': TRACY_SOURCE_PATH,
+            'ref': _tracy_ref
+        }})
 
 project = SimpleNamespace({**vars(project_base), **{
     'name': 'godot',
@@ -292,6 +333,99 @@ def _describe_version(repo: pathlib.Path, ref: str) -> str | None:
     match = _VERSION_NUM.match(tag)
     version = match.group(1) if match else tag.replace('/', '-')
     return f'{version}~'
+
+
+def _paths_equal(a, b) -> bool:
+    return pathlib.Path(a).expanduser().resolve() == pathlib.Path(b).expanduser().resolve()
+
+
+def tracy_install_versions() -> list[tuple[str, pathlib.Path]]:
+    """`(version label, install dir)` for each local Tracy ref.
+
+    Directories sit under GODOT_INSTALL_PATH, named `4.7.2~` or `4.8~`.
+    Empty when that root is unset or no ref describes.
+    """
+    if not GODOT_INSTALL_PATH or not TRACY_SOURCE_PATH:
+        return []
+    repo = pathlib.Path(TRACY_SOURCE_PATH)
+    if not repo.exists():
+        return []
+    root = pathlib.Path(GODOT_INSTALL_PATH)
+    found: list[tuple[str, pathlib.Path]] = []
+    seen: set[str] = set()
+    for ref in tracy_source_refs():
+        version = _describe_version(repo, ref)
+        if not version or version in seen:
+            continue
+        seen.add(version)
+        found.append((version, root / version))
+    return found
+
+
+def fanout_godot_install(builds: list, prefix, install_attr: str) -> list:
+    """One copy of each build per Tracy install folder, when `prefix` is that root.
+
+    Extension projects install into the Godot project. A prefix that is
+    GODOT_INSTALL_PATH follows the version folders. Any other prefix is left
+    as it was. Shared source checkouts stay shared. A build directory that
+    was the build name becomes one directory per version.
+    """
+    if not builds or not prefix or not GODOT_INSTALL_PATH:
+        return builds
+    if not _paths_equal(prefix, GODOT_INSTALL_PATH):
+        return builds
+    versions = tracy_install_versions()
+    if not versions:
+        return builds
+    root = pathlib.Path(GODOT_INSTALL_PATH)
+    out = []
+    for build in builds:
+        for version, dest in versions:
+            cfg = copy.deepcopy(build)
+            old_name = cfg.name
+            cfg.name = f'{old_name}.{version}'
+            if getattr(cfg, 'source_dir', None) == old_name:
+                cfg.source_dir = cfg.name
+            tool = getattr(cfg, 'buildtool', None)
+            if tool is not None and getattr(tool, 'build_dir', None) == old_name:
+                tool.build_dir = cfg.name
+            _point_godot_install(cfg, install_attr, root, dest)
+            out.append(cfg)
+    return out
+
+
+def _point_godot_install(build, install_attr: str, root: pathlib.Path, dest: pathlib.Path) -> None:
+    dest_s = dest.as_posix()
+    current = getattr(build, install_attr, None)
+    if isinstance(current, dict) and 'prefix' in current and _paths_equal(current['prefix'], root):
+        current['prefix'] = dest_s
+    elif current is not None and not isinstance(current, dict) and _paths_equal(current, root):
+        setattr(build, install_attr, dest if isinstance(current, pathlib.Path) else dest_s)
+
+    libtracy = getattr(build, 'libtracy', None)
+    if isinstance(libtracy, dict):
+        for key in ('godot_dir', 'install_prefix'):
+            value = libtracy.get(key)
+            if value and _paths_equal(value, root):
+                libtracy[key] = dest_s
+
+    tool = getattr(build, 'buildtool', None)
+    config_vars = getattr(tool, 'config_vars', None) if tool is not None else None
+    if not config_vars:
+        return
+    for index, item in enumerate(config_vars):
+        text = str(item)
+        for key, suffix in (
+            ('-DGODOTCPP_GDEXTENSION_DIR=', ''),
+            ('-DGODOTCPP_CUSTOM_API_FILE=', '/extension_api.json'),
+        ):
+            if not text.startswith(key):
+                continue
+            folder = text[len(key):]
+            if suffix and folder.endswith(suffix):
+                folder = folder[:-len(suffix)]
+            if _paths_equal(folder, root):
+                config_vars[index] = f'{key}{dest_s}{suffix}'
 
 
 def generate( opts:SimpleNamespace ) -> SimpleNamespace:
@@ -359,21 +493,24 @@ def generate( opts:SimpleNamespace ) -> SimpleNamespace:
     ]
 
     # Naming up to now.
-    # origin/4.7 is also past 4.7.2-stable, so describing every ref would
-    # give the private branch and the 4.7 branch the same suffix.
+    # Only the private fork is described. origin/4.7 is also past
+    # 4.7.2-stable, and describing it would collide with `tracy`.
     version_labels: dict[str, str | None] = {}
+    private_refs = set(tracy_source_refs())
     for build in builds:
 
         # buildtool = build.buildtool
         tc = build.toolchain
         ref = build.source_def.ref
-        if TRACY_REF and ref == TRACY_REF:
+        if ref in private_refs:
             if ref not in version_labels:
                 repo = pathlib.Path(build.source_def.url)
                 version_labels[ref] = _describe_version(repo, ref) if repo.exists() else None
             version = version_labels[ref]
         else:
             version = ref.replace('/', '-')
+        if GODOT_INSTALL_PATH and ref in private_refs and version:
+            build.godot_install = str(pathlib.Path(GODOT_INSTALL_PATH) / version)
 
         # A dev copy of the default variant keeps the name `dev_build`.
         # The other variants keep their label and gain a dev_build tag.
@@ -958,10 +1095,10 @@ def test_scons():
                 return args[args.index(name) + 1] if name in args[:-1] else None
 
             def stub_project():
-                # A template (no TOOLS_ENABLED) must load project data. Without --path it
-                # tries the cwd, which has none, and the failed load ends in OS::alert
-                # ("Couldn't load project data at path ..."), a modal dialog on Windows.
-                # The editor runs a --script without a project, so it gets no stub.
+                # Every --script stage loads this project. A template with no --path
+                # tries the cwd and ends in OS::alert, a modal dialog on Windows.
+                # An editor with no --path opens the last project in the editor
+                # settings, which is outside this tree.
                 stub = (logdir / 'stub_project').resolve()
                 if not dry and 'stub_project' not in ctx:
                     stub.mkdir(parents=True, exist_ok=True)
@@ -973,9 +1110,7 @@ def test_scons():
                 return stub
 
             def script_cmd(script, unsilence, features=None):
-                cmd = [str(exe), '--headless']
-                if is_template():
-                    cmd += ['--path', str(stub_project())]
+                cmd = [str(exe), '--headless', '--path', str(stub_project())]
                 cmd += ['--profiler'] if unsilence else []
                 cmd += ['--script', str(Path(script).resolve()), '--profiler-features',
                         tt['features'] if features is None else features]
@@ -2068,9 +2203,7 @@ def test_scons():
                     fmt.h(f'Log {mode}')
                     sub = result()
                     runs[mode] = sub
-                    eng_cmd = [str(exe), '--headless']
-                    if is_template():
-                        eng_cmd += ['--path', str(stub_project())]
+                    eng_cmd = [str(exe), '--headless', '--path', str(stub_project())]
                     if ctx['silent_client'] is not False:
                         eng_cmd.append('--profiler')
                     eng_cmd += ['--script', str(Path(script).resolve()), '--profiler-features', features]
@@ -2183,11 +2316,9 @@ def test_scons():
                     fmt.h(f'Frame images {mode}')
                     sub = result()
                     runs[mode] = sub
-                    eng_cmd = [str(exe)]
+                    eng_cmd = [str(exe), '--path', str(stub_project())]
                     if headless:
                         eng_cmd.append('--headless')
-                    if is_template():
-                        eng_cmd += ['--path', str(stub_project())]
                     # --profiler unsilences an on-demand build. A from-launch build has no such flag.
                     if ctx['silent_client'] is not False:
                         eng_cmd.append('--profiler')
@@ -3028,8 +3159,8 @@ def config_tracy( cfg:SimpleNamespace ) -> bool:
     :param cfg:
     :return:
     """
-    # This branch lives only in godot-private. Upstream refs do not get it.
-    if not TRACY_REF or cfg.source_def.ref != TRACY_REF:
+    # These branches live only in godot-private. Upstream refs do not get them.
+    if cfg.source_def.ref not in tracy_source_refs():
         return False
     scons = cfg.buildtool
 
