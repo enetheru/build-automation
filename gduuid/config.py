@@ -130,6 +130,9 @@ def generate( opts:SimpleNamespace ) -> SimpleNamespace:
             build.verbs.insert(at, 'install')
         build.script_parts.append( show_stats )
 
+    from godot.config import fanout_godot_install
+    builds = fanout_godot_install(builds, GDUUID_INSTALL_PREFIX, 'gduuid_install')
+
     project.build_configs = {v.name: v for v in builds }
     return  project
 
@@ -148,7 +151,8 @@ def generate( opts:SimpleNamespace ) -> SimpleNamespace:
 #   'install' is <source>/install. An absolute path is used as given. Files
 #   land in <prefix>/addons/enetheru.uuid-extension/. The prefix may be any
 #   folder, including a Godot project. The verb still refuses the source
-#   worktree itself or a folder above it.
+#   worktree itself or a folder above it. When the prefix is the Godot
+#   runner's GODOT_INSTALL_PATH, each build installs into a version subfolder.
 GDUUID_SOURCE_PATH: str | None = None
 GDUUID_INSTALL_PREFIX: str = 'install'
 CUSTOM_GDEXTENSION_DIR:str = ''

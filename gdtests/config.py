@@ -121,6 +121,9 @@ def generate( opts:SimpleNamespace ) -> SimpleNamespace:
             build.verbs.insert(at, 'install')
         build.script_parts.append( show_stats )
 
+    from godot.config import fanout_godot_install
+    builds = fanout_godot_install(builds, GDTESTS_INSTALL_PREFIX, 'gdtests_install')
+
     project.build_configs = {v.name: v for v in builds }
     return  project
 
@@ -131,7 +134,8 @@ def generate( opts:SimpleNamespace ) -> SimpleNamespace:
 #   keeps the GitHub url. A local repo only advertises committed branches.
 # GDTESTS_INSTALL_PREFIX: cmake --install --prefix. Relative paths resolve
 #   against the source worktree. Files land in
-#   <prefix>/addons/enetheru.tests-extension/.
+#   <prefix>/addons/enetheru.tests-extension/. When the prefix is the Godot
+#   runner's GODOT_INSTALL_PATH, each build installs into a version subfolder.
 # CUSTOM_GDEXTENSION_DIR: dumped interface directory. When set, configure
 #   passes it and its unversioned extension_api.json.
 GDTESTS_SOURCE_PATH: str | None = None

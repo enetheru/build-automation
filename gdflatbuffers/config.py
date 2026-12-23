@@ -156,6 +156,9 @@ def generate( opts:SimpleNamespace ) -> SimpleNamespace:
             build.verbs.insert(at, 'install')
         build.script_parts.append( show_stats )
 
+    from godot.config import fanout_godot_install
+    builds = fanout_godot_install(builds, GDFB_INSTALL_PREFIX, 'gdfb_install')
+
     project.build_configs = {v.name: v for v in builds }
     return  project
 
@@ -180,7 +183,9 @@ def generate( opts:SimpleNamespace ) -> SimpleNamespace:
 #   libtracy install takes the main build's slot and the last install wins.
 #   An absolute prefix is also the engine folder: exes, profiling headers,
 #   and the Tracy client sit at its root. libtracy reads them there instead
-#   of searching a toolchain-named build.
+#   of searching a toolchain-named build. When the prefix is the Godot
+#   runner's GODOT_INSTALL_PATH, each build is copied per Tracy version
+#   (`4.7.2~`, `4.8~`) and installs into that subfolder.
 GDFB_SOURCE_PATH: str | None = None
 GDFB_INSTALL_PREFIX: str = 'install'
 CUSTOM_GDEXTENSION_DIR: str | None = None

@@ -27,7 +27,9 @@ from src.expand_config import expand_attr_list, expand_func, short_host
 
 
 # The Godot project that receives addons/terrain_3d.
-INSTALL_PREFIX = Path('C:/Godot/Projects/tokisan-demo')
+# When this is the Godot runner's install root, each build installs into a
+# version subfolder (4.7.2~, 4.8~).
+INSTALL_PREFIX = Path('C:/Godot/godot-tracy')
 ADDON_REL = 'project/addons/terrain_3d'
 
 # template_debug is the library the editor loads. template_release is the export.
@@ -98,6 +100,9 @@ def generate(opts: SimpleNamespace) -> SimpleNamespace:
         build.addon_rel = ADDON_REL
         build.verbs = list(build.verbs) + ['install']
         build.script_parts = list(build.script_parts) + [install_scons, show_stats]
+
+    from godot.config import fanout_godot_install
+    builds = fanout_godot_install(builds, INSTALL_PREFIX, 'install_prefix')
 
     project.build_configs = {build.name: build for build in builds}
     return project
